@@ -1555,13 +1555,18 @@ impl ModelManager {
             // including `.partial` downloads like "model.bin.partial" — is
             // skipped, since it ends in neither extension. The model ID is the
             // filename with its extension removed.
+            // tinyasr `.tzf` packs don't load through transcribe-cpp, but the
+            // worker runs them too (see engine_supervisor::tinyasr_engine).
             let (model_id, is_gguf) = if let Some(stem) = filename.strip_suffix(".bin") {
                 (stem.to_string(), false)
             } else if let Some(stem) = filename.strip_suffix(".gguf") {
                 (stem.to_string(), true)
+            } else if let Some(stem) = filename.strip_suffix(".tzf") {
+                (stem.to_string(), false)
             } else {
                 continue;
             };
+            let is_tinyasr = crate::engine_supervisor::tinyasr_engine::is_tinyasr_model(&path);
 
             // Skip predefined model files, and the language detector (a mirror
             // download lands here), which isn't a transcription model.
@@ -1629,6 +1634,20 @@ impl ModelManager {
             // they stay "unknown" until transcribe-cpp reconciles them at load.
             let probe = if is_gguf {
                 GgufHeaderProber.probe_file(&path)
+            } else if is_tinyasr {
+                // Every tinyasr pack streams; its file name lists its languages.
+                let languages =
+                    crate::engine_supervisor::tinyasr_engine::languages_from_file_name(&path);
+                CapabilityProbe {
+                    verdict: Compatibility::Compatible,
+                    display_name: Some(format!("TinyASR ({})", languages.join(", "))),
+                    architecture: Some("tinyasr".to_string()),
+                    supports_language_detect: Some(languages.len() > 1),
+                    languages: Some(languages),
+                    supports_streaming: Some(true),
+                    supports_translation: Some(false),
+                    ..Default::default()
+                }
             } else {
                 CapabilityProbe::default()
             };

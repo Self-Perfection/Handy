@@ -22,9 +22,12 @@
 //! - `protocol`: the framed request/response protocol between the two.
 //! - `supervisor`: the parent side ([`EngineSupervisor`]).
 //! - `worker`: the child process.
+//! - `tinyasr_engine`: tinyasr (`.tzf`) models, which the worker runs
+//!   without transcribe.cpp.
 
 mod protocol;
 mod supervisor;
+pub mod tinyasr_engine;
 mod worker;
 
 pub use protocol::{DeviceInfo, DeviceSelector, LoadedInfo};

@@ -8,6 +8,7 @@
 use super::protocol::{
     read_message, write_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response,
 };
+use super::tinyasr_engine::{self, TinyEngine};
 use super::{CPU_ONLY_FLAG, LOG_LEVEL_ENV};
 use log::{debug, error, warn, LevelFilter, Log, Metadata, Record};
 use std::fs::File;
@@ -24,9 +25,15 @@ use transcribe_cpp::{
 pub(super) const LOG_LINE_PREFIX: &str = "\u{1}";
 
 /// A request as handed from the stdin reader to the main loop.
-struct Incoming {
-    request: Request,
-    pcm: Vec<f32>,
+pub(super) struct Incoming {
+    pub(super) request: Request,
+    pub(super) pcm: Vec<f32>,
+}
+
+/// The model a worker holds: transcribe.cpp's, or a tinyasr one.
+enum Engine {
+    Cpp(Session),
+    Tiny(Box<TinyEngine>),
 }
 
 pub fn run() -> i32 {
@@ -79,7 +86,7 @@ pub fn run() -> i32 {
     );
 
     let mut output = protocol_out;
-    let mut session: Option<(Session, LoadedInfo)> = None;
+    let mut session: Option<(Engine, LoadedInfo)> = None;
 
     while let Ok(Incoming { request, pcm }) = requests.recv() {
         let finished_run = matches!(request, Request::Run { .. });
@@ -103,7 +110,13 @@ pub fn run() -> i32 {
             } => {
                 // Free any previous model first to avoid holding two at once.
                 session = None;
-                match load(&path, backend, device) {
+                let loaded = if tinyasr_engine::is_tinyasr_model(&path) {
+                    tinyasr_engine::load(&path)
+                        .map(|(engine, info)| (Engine::Tiny(Box::new(engine)), info))
+                } else {
+                    load(&path, backend, device).map(|(session, info)| (Engine::Cpp(session), info))
+                };
+                match loaded {
                     Ok(loaded) => {
                         let info = loaded.1.clone();
                         session = Some(loaded);
@@ -113,7 +126,8 @@ pub fn run() -> i32 {
                 }
             }
             Request::Run { options } => match session.as_mut() {
-                Some((session, info)) => {
+                Some((Engine::Tiny(engine), _)) => Response::Transcript(engine.run(&pcm, &options)),
+                Some((Engine::Cpp(session), info)) => {
                     if inject_fault("run", info.on_gpu) {
                         injected_backend_error()
                     } else {
@@ -126,7 +140,18 @@ pub fn run() -> i32 {
                 None => not_loaded(),
             },
             Request::StreamBegin { run, stream } => match session.as_mut() {
-                Some((session, info)) => match session.stream(&run, &stream) {
+                Some((Engine::Tiny(engine), _)) => {
+                    if write_message(&mut output, &Response::Ok, None).is_err() {
+                        return 1;
+                    }
+                    if let Err(e) = engine.serve_stream(&run, &requests, &mut output) {
+                        error!("Protocol write failed during stream: {}", e);
+                        return 1;
+                    }
+                    crate::memory::trim_freed_memory();
+                    continue;
+                }
+                Some((Engine::Cpp(session), info)) => match session.stream(&run, &stream) {
                     Ok(stream) => {
                         if write_message(&mut output, &Response::Ok, None).is_err() {
                             return 1;

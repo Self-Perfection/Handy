@@ -1374,9 +1374,21 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
         language
     };
 
+    // Auto on a tinyasr pack: keep it to the languages the person speaks, or
+    // it picks among all of its own for every sentence.
+    let language_hint = run_plan.language.or_else(|| {
+        (info.arch == crate::engine_supervisor::tinyasr_engine::ARCH)
+            .then(|| {
+                crate::engine_supervisor::tinyasr_engine::spoken_language_hint(
+                    &settings.spoken_languages,
+                    &languages,
+                )
+            })
+            .flatten()
+    });
     let run_options = RunOptions {
         task: run_plan.task,
-        language: run_plan.language,
+        language: language_hint,
         target_language: run_plan.target_language,
         vocabulary: vocabulary_for_model(info.supports_vocabulary, &settings.custom_words),
         ..Default::default()

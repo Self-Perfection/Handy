@@ -489,6 +489,42 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<bool> {
 
 /// Friendly name advertised by GGUF metadata, if present. Empty strings are not
 /// useful display names, so callers can keep their filename/repo fallback.
+/// What a tinyasr pack can do, before it is loaded: every pack streams, and
+/// its file name lists its languages.
+fn tinyasr_probe(path: &Path) -> CapabilityProbe {
+    let languages = crate::engine_supervisor::tinyasr_engine::languages_from_file_name(path);
+    CapabilityProbe {
+        verdict: Compatibility::Compatible,
+        display_name: Some(format!("TinyASR ({})", languages.join(", "))),
+        architecture: Some(crate::engine_supervisor::tinyasr_engine::ARCH.to_string()),
+        supports_language_detect: Some(languages.len() > 1),
+        languages: Some(languages),
+        supports_streaming: Some(true),
+        supports_translation: Some(false),
+        ..Default::default()
+    }
+}
+
+/// tinyasr packs in a Hugging Face snapshot of its repo, as
+/// `(path in the repo, full path)`. The repo keeps them under `models/`.
+fn tinyasr_files_in_snapshot(snapshot: &Path) -> Vec<(String, PathBuf)> {
+    let dir = snapshot.join("models");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let path = entry.path();
+            (crate::engine_supervisor::tinyasr_engine::is_tinyasr_model(&path) && path.is_file())
+                .then(|| (format!("models/{name}"), path))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 fn probed_display_name(probe: &CapabilityProbe) -> Option<String> {
     probe
         .display_name
@@ -1561,7 +1597,9 @@ impl ModelManager {
                 (stem.to_string(), false)
             } else if let Some(stem) = filename.strip_suffix(".gguf") {
                 (stem.to_string(), true)
-            } else if let Some(stem) = filename.strip_suffix(".tzf") {
+            } else if let Some(stem) =
+                crate::engine_supervisor::tinyasr_engine::model_stem(&filename)
+            {
                 (stem.to_string(), false)
             } else {
                 continue;
@@ -1635,19 +1673,7 @@ impl ModelManager {
             let probe = if is_gguf {
                 GgufHeaderProber.probe_file(&path)
             } else if is_tinyasr {
-                // Every tinyasr pack streams; its file name lists its languages.
-                let languages =
-                    crate::engine_supervisor::tinyasr_engine::languages_from_file_name(&path);
-                CapabilityProbe {
-                    verdict: Compatibility::Compatible,
-                    display_name: Some(format!("TinyASR ({})", languages.join(", "))),
-                    architecture: Some("tinyasr".to_string()),
-                    supports_language_detect: Some(languages.len() > 1),
-                    languages: Some(languages),
-                    supports_streaming: Some(true),
-                    supports_translation: Some(false),
-                    ..Default::default()
-                }
+                tinyasr_probe(&path)
             } else {
                 CapabilityProbe::default()
             };
@@ -1742,6 +1768,50 @@ impl ModelManager {
                 let Some(revision) = snapshot.file_name().and_then(|name| name.to_str()) else {
                     continue;
                 };
+
+                // tinyasr packs aren't GGUF; the worker runs them itself.
+                if repo_id == crate::engine_supervisor::tinyasr_engine::HF_REPO {
+                    for (fname, path) in tinyasr_files_in_snapshot(&snapshot) {
+                        let model_id = format!("{}/{}", repo_id, fname);
+                        if available_models.contains_key(&model_id) {
+                            continue;
+                        }
+                        let caps = local_caps(&tinyasr_probe(&path));
+                        let size_mb = path
+                            .metadata()
+                            .map(|m| m.len() / (1024 * 1024))
+                            .unwrap_or(0);
+                        info!("Discovered tinyasr model in HF cache: {}", model_id);
+                        available_models.insert(
+                            model_id.clone(),
+                            ModelInfo {
+                                id: model_id,
+                                name: probed_display_name(&tinyasr_probe(&path))
+                                    .unwrap_or_else(|| fname.clone()),
+                                description: format!("From Hugging Face cache: {}", repo_id),
+                                filename: fname,
+                                source: ModelSource::HuggingFace {
+                                    repo_id: repo_id.clone(),
+                                    revision: revision.to_string(),
+                                },
+                                size_mb,
+                                is_downloaded: true,
+                                is_downloading: false,
+                                partial_size: 0,
+                                accuracy_score: 0.0,
+                                speed_score: 0.0,
+                                supports_translation: caps.supports_translation,
+                                is_recommended: false,
+                                supported_languages: caps.supported_languages,
+                                supports_language_selection: caps.supports_language_selection,
+                                is_custom: true,
+                                supports_streaming: caps.supports_streaming,
+                                supports_language_detection: caps.supports_language_detection,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 let Ok(files) = fs::read_dir(&snapshot) else {
                     continue;
                 };

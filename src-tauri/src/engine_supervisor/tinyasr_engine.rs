@@ -6,11 +6,14 @@
 //! tell the two engines apart, so the rest of Handy (live preview, language
 //! setting, history) needs nothing of its own for it.
 //!
-//! A model is a `.tzf` file (gunzipped from the `.tzf.gz` tinyasr publishes).
-//! It needs Silero VAD as ONNX, which it looks for next to the model as
-//! `silero_vad.onnx`.
+//! A model is a `.tzf` file, or the `.tzf.gz` tinyasr publishes, unpacked in
+//! memory at load. It needs Silero VAD as ONNX, which it looks for next to the
+//! model as `silero_vad.onnx` (or `.onnx.gz`). Both layouts work: the files
+//! dropped into Handy's models folder, or a Hugging Face cache snapshot of
+//! `TelegramMessenger/TinyASR` (`hf download TelegramMessenger/TinyASR
+//! models/en-ru-uk.tzf.gz models/silero_vad.onnx.gz`).
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -21,26 +24,42 @@ use transcribe_cpp::{
 
 use super::protocol::{write_message, LoadedInfo, Request, Response};
 
-/// Extension of a tinyasr model file.
-pub const EXTENSION: &str = "tzf";
-/// Silero VAD, as ONNX, expected next to the model.
-const VAD_FILE: &str = "silero_vad.onnx";
+/// Suffixes of a tinyasr model file: as published, and unpacked.
+const SUFFIXES: [&str; 2] = [".tzf.gz", ".tzf"];
+/// Silero VAD, as ONNX, expected next to the model (unpacked or not).
+const VAD_FILES: [&str; 2] = ["silero_vad.onnx", "silero_vad.onnx.gz"];
+/// [`LoadedInfo::arch`] of a tinyasr model.
+pub const ARCH: &str = "tinyasr";
+/// The Hugging Face repo tinyasr publishes its models in.
+pub const HF_REPO: &str = "TelegramMessenger/TinyASR";
 /// Threads for the bigger steps of a pass. tinyasr's own measurements show
 /// little gain beyond the performance cores; 4 covers most laptops.
 const MAX_THREADS: usize = 4;
 
-/// Whether `path` is a tinyasr model, by its extension.
+/// The name of a tinyasr model file without its suffix (`en-ru-uk`), or
+/// `None` if `file_name` isn't one.
+pub fn model_stem(file_name: &str) -> Option<&str> {
+    SUFFIXES
+        .iter()
+        .find_map(|suffix| file_name.strip_suffix(suffix))
+        .filter(|stem| !stem.is_empty())
+}
+
+/// Whether `path` is a tinyasr model, by its name.
 pub fn is_tinyasr_model(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(EXTENSION))
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(model_stem)
+        .is_some()
 }
 
 /// The languages a model's file name lists: tinyasr names its packs by them,
 /// e.g. `en-ru-uk.tzf`. Only a hint for listing the model before it is loaded;
 /// the loaded model reports its own.
 pub fn languages_from_file_name(path: &Path) -> Vec<String> {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(model_stem)
         .map(|stem| {
             stem.split('-')
                 .filter(|code| (2..=3).contains(&code.len()))
@@ -55,15 +74,36 @@ pub struct TinyEngine {
     models: tinyasr::Models,
 }
 
+/// A file's bytes, unpacked if its name ends in `.gz`.
+fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+    {
+        return Ok(bytes);
+    }
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(bytes.as_slice())
+        .read_to_end(&mut unpacked)
+        .map_err(|e| format!("Failed to unpack {}: {e}", path.display()))?;
+    Ok(unpacked)
+}
+
 pub fn load(path: &Path) -> Result<(TinyEngine, LoadedInfo), String> {
-    let asr = std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let vad_path = path.with_file_name(VAD_FILE);
-    let vad = std::fs::read(&vad_path).map_err(|e| {
-        format!(
-            "tinyasr needs Silero VAD as {} next to the model: {e}",
-            vad_path.display()
-        )
-    })?;
+    let asr = read_file(path)?;
+    let vad_path = VAD_FILES
+        .iter()
+        .map(|name| path.with_file_name(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            format!(
+                "tinyasr needs Silero VAD as {} next to the model",
+                path.with_file_name(VAD_FILES[0]).display()
+            )
+        })?;
+    let vad = read_file(&vad_path)?;
     let mut models = tinyasr::Models::load(tinyasr::Files {
         asr: &asr,
         vad: &vad,
@@ -84,7 +124,7 @@ pub fn load(path: &Path) -> Result<(TinyEngine, LoadedInfo), String> {
         models.chunk_ms()
     );
     let info = LoadedInfo {
-        arch: "tinyasr".to_string(),
+        arch: ARCH.to_string(),
         variant: String::new(),
         backend: "CPU".to_string(),
         device: "CPU".to_string(),
@@ -111,24 +151,17 @@ pub fn load(path: &Path) -> Result<(TinyEngine, LoadedInfo), String> {
 }
 
 impl TinyEngine {
-    /// The languages to recognize in: the one asked for if the model has it,
-    /// otherwise all of the model's (the model then picks the one it is surest
-    /// of, at the cost of a full pass in each).
+    /// The languages to recognize in: those asked for that the model has
+    /// (`language` may list several, comma-separated, see
+    /// [`spoken_language_hint`]), otherwise all of the model's. With several
+    /// the model picks, for every sentence, the one it is surest of, at the
+    /// cost of a full pass in each.
     fn langs_for(&self, language: Option<&str>) -> Vec<String> {
         let model_langs = self.models.langs();
-        match language {
-            Some(wanted) => {
-                let base = wanted.split(['-', '_']).next().unwrap_or(wanted);
-                model_langs
-                    .iter()
-                    .find(|code| {
-                        code.eq_ignore_ascii_case(wanted) || code.eq_ignore_ascii_case(base)
-                    })
-                    .map(|code| vec![code.to_string()])
-                    .unwrap_or_default()
-            }
-            None => Vec::new(),
-        }
+        let model_langs: Vec<String> = model_langs.iter().map(|l| l.to_string()).collect();
+        language
+            .map(|wanted| matching_languages(wanted.split(','), &model_langs))
+            .unwrap_or_default()
     }
 
     pub fn run(&self, pcm: &[f32], options: &RunOptions) -> Transcript {
@@ -199,6 +232,39 @@ impl TinyEngine {
         }
         Ok(())
     }
+}
+
+/// The model's codes for the `wanted` languages it has, in the model's
+/// order. A regional code matches its base language (`zh-Hans` -> `zh`).
+fn matching_languages<'a>(
+    wanted: impl IntoIterator<Item = &'a str>,
+    model_langs: &[String],
+) -> Vec<String> {
+    let wanted: Vec<&str> = wanted
+        .into_iter()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .collect();
+    model_langs
+        .iter()
+        .filter(|code| {
+            wanted.iter().any(|w| {
+                let base = w.split(['-', '_']).next().unwrap_or(w);
+                code.eq_ignore_ascii_case(w) || code.eq_ignore_ascii_case(base)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The language hint for a tinyasr model when Handy's language is Auto: the
+/// languages the person speaks (`spoken_languages`, from onboarding) that the
+/// model has, comma-separated. Otherwise a pack such as en-ru-uk would choose
+/// among all three for every sentence and sometimes take one the person never
+/// speaks. `None` when none match: the model then uses all of its own.
+pub fn spoken_language_hint(spoken: &[String], model_langs: &[String]) -> Option<String> {
+    let matching = matching_languages(spoken.iter().map(String::as_str), model_langs);
+    (!matching.is_empty()).then(|| matching.join(","))
 }
 
 /// A live session's text as tinyasr reports it: final words, and the words
@@ -316,6 +382,32 @@ mod tests {
             vec!["en", "ru", "uk"]
         );
         assert_eq!(languages_from_file_name(Path::new("yue.tzf")), vec!["yue"]);
+        assert_eq!(
+            languages_from_file_name(Path::new("models/en-ru-uk.tzf.gz")),
+            vec!["en", "ru", "uk"]
+        );
+        assert!(is_tinyasr_model(Path::new("a/fr-de.tzf.gz")));
+        assert!(!is_tinyasr_model(Path::new("a/silero_vad.onnx.gz")));
+        assert!(!is_tinyasr_model(Path::new(".tzf")));
+    }
+
+    #[test]
+    fn auto_language_keeps_to_the_spoken_ones() {
+        let model = vec!["en".to_string(), "ru".to_string(), "uk".to_string()];
+        let spoken = |codes: &[&str]| codes.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            spoken_language_hint(&spoken(&["ru", "en"]), &model).as_deref(),
+            Some("en,ru")
+        );
+        assert_eq!(
+            spoken_language_hint(&spoken(&["en-US"]), &model).as_deref(),
+            Some("en")
+        );
+        assert_eq!(spoken_language_hint(&spoken(&["ja"]), &model), None);
+        assert_eq!(
+            matching_languages("ru, uk".split(','), &model),
+            vec!["ru", "uk"]
+        );
     }
 
     #[test]

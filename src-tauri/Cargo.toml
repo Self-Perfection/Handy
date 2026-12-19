@@ -61,6 +61,8 @@ rodio = { version = "0.23.0", default-features = false, features = ["playback", 
 # Runs tinyasr (.tzf) models in the worker, without transcribe.cpp; see
 # engine_supervisor::tinyasr_engine. Pure Rust, no dependencies.
 tinyasr = "0.1"
+# Unpacks the .tzf.gz / .onnx.gz files tinyasr publishes. Already in the tree.
+flate2 = "1"
 symphonia = { version = "0.5.5", features = ["aac", "alac", "isomp4", "mp3", "aiff"] }
 # Opus (most .ogg/.opus/.webm voice notes), which symphonia can't decode.
 # Builds libopus from source with cmake. 0.2 is the last for symphonia 0.5;
